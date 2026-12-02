@@ -13,6 +13,8 @@ Deciso con Alessandro il 23 novembre 2026. Il gestionale e l'app sono una **prop
 6. In Stage Computer › **Lettura** si vede l'avanzamento («letti 37 di 60, caricati 12, 2 da guardare»). In Lotti, «Excel» scarica il file del lotto: una riga per PC.
 7. Nell'app: foto del seriale, la scheda è già piena con i dati veri del PC, poi grado, prezzo, bancale e posto. Un bancale senza posto non si conferma.
 
+Finché il gestionale non è collegato, la pagina del server (`http://<server>:8088`) ha il tasto **Scarica Excel**: una riga per PC, con le stesse colonne dell'Excel del lotto del gestionale. Quelle che il PC non può dire (grado, difetti, prezzo, bancale, posto…) restano vuote. Senza Supabase configurato le letture restano «In coda»: è normale.
+
 Dalla seconda volta il server può accendere tutti i PC già letti con un comando solo (`banco.py sveglia L-031`). Funziona se il BIOS ha l'accensione dalla rete e il PC ha la corrente attaccata. Il lettore la attiva da solo solo se in `banco.json` c'è `"accendi_dalla_rete": true` e il BIOS non ha password.
 
 ## Le parti

@@ -9,6 +9,7 @@ Gira su un PC qualsiasi collegato allo switch del banco (Debian 12). Solo Python
   · la manda a Supabase con registra_lettura(): entra con il codice del banco, mai con una persona
   · dà ai PC i file del lettore per partire dalla rete (/live/...)
   · accende i PC già conosciuti dalla rete con un solo comando (sveglia), dalla seconda volta
+  · «Scarica Excel» sulla pagina (/excel): una riga per PC, le stesse colonne dell'Excel del lotto del gestionale
 
 Comandi:
   banco.py avvia                  il servizio (lo fa partire systemd)
@@ -20,7 +21,7 @@ Impostazioni: /etc/messina-banco/banco.json (modello in banco.esempio.json). Il 
 import datetime, html, json, os, re, socket, sqlite3, sys, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSIONE = '1.0'
+VERSIONE = '1.1'
 PORTA_SCOPERTA = 47474
 IMPOSTAZIONI = os.environ.get('MESSINA_BANCO', '/etc/messina-banco/banco.json')
 C = {}                      # impostazioni lette all'avvio
@@ -149,6 +150,14 @@ class Gestore(BaseHTTPRequestHandler):
         if self.path == '/impostazioni': return self.rispondi(200, {'accendi_dalla_rete': bool(C['accendi_dalla_rete']), 'versione': VERSIONE})
         if self.path.startswith('/live/'): return self.file(self.path[len('/live/'):])
         if self.path in ('/', '/stato'): return self.rispondi(200, pagina_stato(), 'text/html; charset=utf-8')
+        if self.path.split('?')[0] == '/excel':
+            nome = 'Letture banco ' + datetime.date.today().strftime('%d-%m-%Y') + '.xlsx'
+            b = xlsx(righe_excel())
+            self.send_response(200); self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+            self.send_header('Content-Disposition', f'attachment; filename="{nome}"'); self.send_header('Content-Length', str(len(b)))
+            self.send_header('Cache-Control', 'no-store'); self.end_headers()
+            if self.command != 'HEAD': self.wfile.write(b)
+            return
         return self.rispondi(404, {'ok': False})
     do_HEAD = do_GET
 
@@ -165,6 +174,97 @@ class Gestore(BaseHTTPRequestHandler):
                 b = f.read(1 << 20)
                 if not b: break
                 self.wfile.write(b)
+
+# --------------------------------------------------------------------------- l'Excel delle letture (finché il gestionale non è collegato)
+
+# Le stesse colonne, nello stesso ordine, dell'Excel del lotto e dell'Inventario del gestionale (XCOL in corporation/index.tsx):
+# i file che parlano della stessa cosa hanno colonne identiche. Quelle che il PC non può dire restano vuote, da compilare.
+XCOL = ['Seriale', 'Marca', 'Modello', 'Codice modello', 'Processore', 'RAM', 'Disco', 'Salute disco', 'Ore disco', 'Batteria %',
+        'Cicli batteria', 'Schermo', 'Scheda video', 'Password BIOS', 'Cancellazione', 'Grado', 'Difetti', 'Lotto', 'Costo', 'Prezzo',
+        'Stato', 'Siti', 'Giorni', 'Bancale', 'Posto', 'Postazione', 'Letto il', 'Caricato il', 'Foto']
+LARGHEZZE = {'Seriale': 16, 'Marca': 10, 'Modello': 26, 'Codice modello': 16, 'Processore': 30, 'Disco': 26, 'Salute disco': 14,
+             'Schermo': 22, 'Scheda video': 26, 'Password BIOS': 14, 'Cancellazione': 14, 'Difetti': 20, 'Letto il': 17, 'Caricato il': 17}
+
+def righe_excel():
+    """Una riga per PC (seriale), nell'ordine dell'ultima lettura. Se un PC è passato più volte dal banco vale l'ultima,
+    ma un dato che questa volta manca resta quello letto prima (come registra_lettura nel gestionale)."""
+    with DB_LOCK:
+        tutte = DB.execute('select ricevuta_il, seriale, dati from letture order by id').fetchall()
+    per_pc = {}
+    for q, ser, d in tutte:
+        try: x = json.loads(d)
+        except ValueError: x = {}
+        chiave = (ser or '').strip().upper() or f'senza-seriale-{len(per_pc)}'
+        prima = per_pc.pop(chiave, (None, {}))[1]              # riletto: vince il nuovo, ma un dato che manca resta quello di prima
+        per_pc[chiave] = (q, {**prima, **{k: v for k, v in x.items() if v not in (None, '')}})   # come registra_lettura nel gestionale
+    righe = []
+    for q, x in per_pc.values():
+        pb = x.get('password_bios')
+        try: letto = datetime.datetime.fromisoformat(q).strftime('%d/%m/%Y %H:%M')
+        except ValueError: letto = q
+        v = {'Seriale': (x.get('seriale') or '').strip().upper() or None, 'Marca': x.get('marca'), 'Modello': x.get('modello'),
+             'Codice modello': x.get('codice_modello'), 'Processore': x.get('cpu'), 'RAM': x.get('ram'), 'Disco': x.get('disco'),
+             'Salute disco': x.get('disco_salute'), 'Ore disco': x.get('disco_ore'), 'Batteria %': x.get('batteria_pct'),
+             'Cicli batteria': x.get('batteria_cicli'), 'Schermo': x.get('schermo'), 'Scheda video': x.get('gpu'),
+             'Password BIOS': 'Sì' if pb is True else 'No' if pb is False else None, 'Postazione': x.get('postazione'), 'Letto il': letto}
+        righe.append([v.get(c) for c in XCOL])
+    return righe
+
+def _col(n):
+    s = ''
+    while n: n, r = divmod(n - 1, 26); s = chr(65 + r) + s
+    return s
+
+def _xml(t): return html.escape(str(t), quote=False).translate({i: None for i in range(32) if i not in (9, 10, 13)})
+
+def xlsx(righe):
+    """Un .xlsx vero (Excel, Numbers, Google Fogli), scritto a mano: sul server non serve nessuna libreria."""
+    import io, zipfile
+    def cella(rif, val, stile=0):
+        s = f' s="{stile}"' if stile else ''
+        if val is None or val == '': return ''
+        if isinstance(val, bool): val = 'Sì' if val else 'No'
+        if isinstance(val, (int, float)): return f'<c r="{rif}"{s}><v>{val}</v></c>'
+        return f'<c r="{rif}" t="inlineStr"{s}><is><t xml:space="preserve">{_xml(val)}</t></is></c>'
+    ultima = _col(len(XCOL))
+    corpo = ['<row r="1">' + ''.join(cella(f'{_col(i)}1', c, 1) for i, c in enumerate(XCOL, 1)) + '</row>']
+    for n, r in enumerate(righe, 2):
+        corpo.append(f'<row r="{n}">' + ''.join(cella(f'{_col(i)}{n}', v) for i, v in enumerate(r, 1)) + '</row>')
+    colonne = ''.join(f'<col min="{i}" max="{i}" width="{LARGHEZZE.get(c, max(10, len(c) + 3))}" customWidth="1"/>' for i, c in enumerate(XCOL, 1))
+    foglio = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+              '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+              f'<cols>{colonne}</cols><sheetData>{"".join(corpo)}</sheetData>'
+              f'<autoFilter ref="A1:{ultima}{max(1, len(righe) + 1)}"/></worksheet>')
+    file = {
+        '[Content_Types].xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
+        '_rels/.rels': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        'xl/workbook.xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Letture" sheetId="1" r:id="rId1"/></sheets>'
+            f'<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Letture!$A$1:${ultima}${max(1, len(righe) + 1)}</definedName></definedNames></workbook>',
+        'xl/_rels/workbook.xml.rels': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
+        'xl/styles.xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+            '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>'
+            '<fill><patternFill patternType="solid"><fgColor rgb="FFF2F3F5"/><bgColor indexed="64"/></patternFill></fill></fills>'
+            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+            '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+            '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs>'
+            '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
+        'xl/worksheets/sheet1.xml': foglio,
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        for nome, testo in file.items(): z.writestr(nome, testo)
+    return buf.getvalue()
 
 def conti():
     oggi = datetime.date.today().isoformat()
@@ -187,9 +287,10 @@ def pagina_stato():
 <style>body{{font-family:system-ui,sans-serif;background:#f2f3f5;color:#111214;margin:0;padding:24px}}h1{{font-size:22px;margin:0 0 16px}}
 .g{{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px}}.c{{background:#fff;border-radius:14px;padding:14px 18px;min-width:140px}}.c b{{font-size:28px;display:block}}
 table{{width:100%;border-collapse:collapse;background:#fff;border-radius:14px;overflow:hidden}}td,th{{padding:8px 10px;border-bottom:1px solid rgba(17,18,20,.09);text-align:left;font-size:14px}}
-th{{color:#5b5e66;font-weight:600}}</style></head><body><h1>Banco · {html.escape(C['nome'])}</h1><div class="g">
+th{{color:#5b5e66;font-weight:600}}.x{{align-self:center;margin-left:auto;padding:12px 20px;border:1.5px solid #111214;border-radius:12px;color:#111214;text-decoration:none;font-weight:600}}</style></head><body><h1>Banco · {html.escape(C['nome'])}</h1><div class="g">
 <div class="c">Letti oggi<b>{sum(t.values())}</b></div><div class="c">Inviati<b>{t.get("Inviata", 0)}</b></div>
-<div class="c">In coda<b>{coda}</b></div><div class="c">Rifiutati<b>{t.get("Rifiutata", 0)}</b></div></div>
+<div class="c">In coda<b>{coda}</b></div><div class="c">Rifiutati<b>{t.get("Rifiutata", 0)}</b></div>
+<a class="x" href="/excel">Scarica Excel</a></div>
 <table><tr><th>Ora</th><th>Seriale</th><th>Modello</th><th>Postazione</th><th>Stato</th><th>Nota</th></tr>{righe or '<tr><td colspan="6">Nessuna lettura.</td></tr>'}</table></body></html>'''
 
 # --------------------------------------------------------------------------- «c'è un server?»
